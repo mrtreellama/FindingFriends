@@ -32,10 +32,12 @@ function friendsForPlayerCount(count) {
   return count === 6 ? 2 : 1;
 }
 
-// A is the ceiling: wins past A leave the player at A.
-function advanceLevel(level, delta) {
+// A is the ceiling: wins past A leave the player at A. The starting rank
+// is the floor, so manual adjustments can't drop a player below it.
+function advanceLevel(level, delta, floorRank) {
   const i = RANKS.indexOf(level);
-  return RANKS[Math.min(i + delta, RANKS.length - 1)];
+  const floor = floorRank ? RANKS.indexOf(floorRank) : 0;
+  return RANKS[Math.max(floor, Math.min(i + delta, RANKS.length - 1))];
 }
 
 /* ============================================================
@@ -52,8 +54,15 @@ function loadIndex() {
 function saveIndex(idx) { localStorage.setItem(LS_INDEX, JSON.stringify(idx)); }
 
 function loadGame(id) {
-  try { return JSON.parse(localStorage.getItem(gameKey(id))); }
+  try { return normalizeGame(JSON.parse(localStorage.getItem(gameKey(id)))); }
   catch { return null; }
+}
+
+// Fill in fields added after a game was first saved (forward-compat).
+function normalizeGame(g) {
+  if (!g) return g;
+  if (!Array.isArray(g.adjustments)) g.adjustments = [];
+  return g;
 }
 
 function saveGame(g) {
@@ -93,6 +102,7 @@ let setupDraft = null;     // { count, names[], rank }
 let startDraft = null;     // { declarerId, trumpSuit, friends[] }
 let revealIdx = null;      // index of friend chip whose picker is open
 let sheet = null;          // close-round sheet: { points, delta, deltaTouched, nextDeclarerId }
+let standingsEdit = false;  // whether the Standings tab is in level-adjust mode
 
 /* ============================================================
  * Helpers
@@ -257,6 +267,7 @@ function createGameFromDraft() {
     },
     players,
     rounds: [],
+    adjustments: [],
     nextDeclarerId: null,
     status: "active",
   };
@@ -441,7 +452,7 @@ function renderLiveRound(r) {
         <ul>${declSide.map((id) => `<li class="${id === r.declarerId ? "declarer-tag" : ""}">${esc(playerName(g, id))}</li>`).join("")}</ul>
       </div>
       <div class="side">
-        <h4>Defending${unrevealed ? " *" : ""}</h4>
+        <h4>Opponents${unrevealed ? " *" : ""}</h4>
         <ul>${defenders.map((p) => `<li>${esc(p.name)}</li>`).join("")}</ul>
       </div>
     </div>
@@ -464,7 +475,7 @@ function renderSheet() {
     <div class="backdrop" data-action="cancel-sheet"></div>
     <div class="sheet">
       <h2>Close round</h2>
-      <label class="field" for="pts-input">Defenders' final points (0–${TOTAL_POINTS})</label>
+      <label class="field" for="pts-input">Opponents' final points (0–${TOTAL_POINTS})</label>
       <input type="number" id="pts-input" data-field="points" inputmode="numeric" step="5" min="0" max="${TOTAL_POINTS}"
              value="${sheet.points === null ? "" : sheet.points}" placeholder="e.g. 65">
       <div id="sheet-dynamic">${renderSheetDynamic(r)}</div>
@@ -480,7 +491,7 @@ function renderSheetDynamic(r) {
   if (!valid) {
     return `
       ${pts !== null && pts > TOTAL_POINTS ? `<div class="warn">Points can't exceed ${TOTAL_POINTS}.</div>` : ""}
-      <p class="muted">Enter the defenders' point total to see the outcome.</p>
+      <p class="muted">Enter the opponents' point total to see the outcome.</p>
       <div class="row" style="margin-top:14px">
         <button class="btn ghost" data-action="cancel-sheet">Cancel</button>
         <button class="btn primary" disabled>Confirm</button>
@@ -498,7 +509,7 @@ function renderSheetDynamic(r) {
 
   let outcomeText, outcomeClass;
   if (band.outcome === "declaring") { outcomeText = "Declaring side wins"; outcomeClass = "declaring"; }
-  else if (band.outcome === "defending") { outcomeText = "Defenders win"; outcomeClass = "defending"; }
+  else if (band.outcome === "defending") { outcomeText = "Opponents win"; outcomeClass = "defending"; }
   else { outcomeText = "Tie — no one advances"; outcomeClass = "tie"; }
 
   // Next-declarer candidates: winning side; on a tie anyone (default current declarer)
@@ -570,6 +581,71 @@ function confirmCloseRound() {
   render();
 }
 
+/* ---------- Timeline & streaks ---------- */
+
+// Replays closed rounds + manual adjustments in time order from the starting
+// rank, producing the running standings after each event. Because every level
+// change flows through here, the final line always equals the live standings.
+function buildTimeline(g) {
+  const floor = g.settings.startingRank;
+  const events = [];
+  for (const r of g.rounds) {
+    if (r.winningSide === null) continue;
+    events.push({ kind: "round", at: r.closedAt || r.startedAt || 0, round: r });
+  }
+  for (const adj of g.adjustments || []) {
+    events.push({ kind: "adjust", at: adj.at || 0, adj });
+  }
+  events.sort((a, b) => a.at - b.at);
+
+  const level = {};
+  const streak = {};
+  for (const p of g.players) { level[p.id] = floor; streak[p.id] = 0; }
+
+  const rows = [];
+  for (const ev of events) {
+    let movers = [];
+    if (ev.kind === "round") {
+      const winners = Object.keys(ev.round.levelDeltas || {});
+      for (const [pid, d] of Object.entries(ev.round.levelDeltas || {})) {
+        level[pid] = advanceLevel(level[pid], d, floor);
+      }
+      for (const p of g.players) streak[p.id] = winners.includes(p.id) ? streak[p.id] + 1 : 0;
+      movers = winners;
+    } else {
+      const a = ev.adj;
+      level[a.playerId] = advanceLevel(level[a.playerId], a.delta, floor);
+      movers = [a.playerId];
+      // manual adjustments don't count toward win streaks
+    }
+    rows.push({ ev, level: { ...level }, streak: { ...streak }, movers });
+  }
+  return rows;
+}
+
+// Current consecutive winning-side count per player (from the last timeline row).
+function computeStreaks(g) {
+  const rows = buildTimeline(g);
+  const streak = {};
+  for (const p of g.players) streak[p.id] = 0;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].ev.kind === "round") return rows[i].streak;
+  }
+  return streak;
+}
+
+function adjustLevel(pid, dir) {
+  const g = current;
+  const p = playerById(g, pid);
+  if (!p) return;
+  const to = advanceLevel(p.level, dir, g.settings.startingRank);
+  if (to === p.level) return; // already at a ceiling/floor
+  g.adjustments.push({ playerId: pid, from: p.level, to, delta: dir, at: Date.now() });
+  p.level = to;
+  saveGame(g);
+  render();
+}
+
 /* ---------- Standings tab ---------- */
 
 function renderStandingsTab() {
@@ -579,16 +655,33 @@ function renderStandingsTab() {
     return d !== 0 ? d : a.name.localeCompare(b.name);
   });
   const topIdx = RANKS.indexOf(sorted[0].level);
+  const streaks = computeStreaks(g);
+  const editing = standingsEdit && g.status === "active";
+  const floor = g.settings.startingRank;
 
   return `
-    <h2>Standings</h2>
-    <div class="stack">
-      ${sorted.map((p) => `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <h2 style="margin:0">Standings</h2>
+      ${g.status === "active" ? `
+        <button class="btn ghost small-btn" data-action="toggle-standings-edit">${editing ? "Done" : "Adjust"}</button>` : ""}
+    </div>
+    ${editing ? `<p class="muted small">Tap −/＋ to correct any player's level (e.g. the Jack Hook rule). Changes are logged in History.</p>` : ""}
+    <div class="stack" style="margin-top:10px">
+      ${sorted.map((p) => {
+        const st = streaks[p.id] || 0;
+        return `
         <div class="standing-row ${RANKS.indexOf(p.level) === topIdx ? "leader" : ""}">
           <div class="lvl">${p.level}</div>
           <div class="nm">${esc(p.name)}</div>
+          ${st >= 2 ? `<span class="flame" title="${st} wins in a row">🔥 ${st}</span>` : ""}
           ${p.level === "A" ? `<span class="badge">at A</span>` : ""}
-        </div>`).join("")}
+          ${editing ? `
+            <div class="adjust">
+              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="-1" ${p.level === floor ? "disabled" : ""}>−</button>
+              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="1" ${p.level === "A" ? "disabled" : ""}>＋</button>
+            </div>` : ""}
+        </div>`;
+      }).join("")}
     </div>
     ${g.status === "active" ? `
       <div class="stack" style="margin-top:20px">
@@ -600,39 +693,104 @@ function renderStandingsTab() {
 
 function renderHistoryTab() {
   const g = current;
-  const rounds = [...g.rounds].reverse();
-  if (!rounds.length) return `<h2>History</h2><div class="empty">No rounds yet.</div>`;
+  const rows = buildTimeline(g);
+  if (!rows.length) return `<h2>History</h2><div class="empty">No rounds yet — the score tally builds here after each round.</div>`;
+
+  const floor = g.settings.startingRank;
+  // Column order follows the players list (stable across rounds).
+  const cols = g.players;
+
+  // Score-tally table: one row per event, cells = each player's level after it.
+  const headCells = cols.map((p) => `<th title="${esc(p.name)}">${esc(p.name)}</th>`).join("");
+  const startRow = `
+    <tr class="start-row">
+      <th class="rowlab">Start</th>
+      ${cols.map(() => `<td>${floor}</td>`).join("")}
+    </tr>`;
+
+  const bodyRows = rows.map((row) => {
+    const isRound = row.ev.kind === "round";
+    let label, sub;
+    if (isRound) {
+      const r = row.ev.round;
+      label = `R${r.index}`;
+      sub = `${suitLabel(r.trumpSuit)}${esc(r.trumpRank)}`;
+    } else {
+      label = "⚙";
+      sub = "adj";
+    }
+    const cells = cols.map((p) => {
+      const moved = row.movers.includes(p.id);
+      const st = row.streak[p.id] || 0;
+      const flame = isRound && st >= 2 ? `<span class="cell-flame">🔥</span>` : "";
+      return `<td class="${moved ? "moved" : ""}">${row.level[p.id]}${flame}</td>`;
+    }).join("");
+    return `
+      <tr>
+        <th class="rowlab"><span class="rl">${label}</span><span class="rl-sub">${sub}</span></th>
+        ${cells}
+      </tr>`;
+  }).join("");
+
+  const tally = `
+    <div class="tally-wrap">
+      <table class="tally">
+        <thead><tr><th class="rowlab"></th>${headCells}</tr></thead>
+        <tbody>${startRow}${bodyRows}</tbody>
+      </table>
+    </div>`;
+
+  // Per-round detail (chronological), including hot-streak call-outs.
+  const details = rows.filter((row) => row.ev.kind === "round").map((row) => {
+    const r = row.ev.round;
+    const friends = r.calledFriends.map((f, i) => {
+      const by = r.revealedFriends[i];
+      return `${cardHtml(f)}${by ? " → " + esc(playerName(g, by)) : ""}`;
+    }).join(", ");
+    let outcome, cls;
+    if (r.winningSide === "declaring") { outcome = "Declaring wins"; cls = "declaring"; }
+    else if (r.winningSide === "defending") { outcome = "Opponents win"; cls = "defending"; }
+    else { outcome = "Tie"; cls = "tie"; }
+    const deltas = Object.entries(r.levelDeltas);
+    const deltaText = deltas.length
+      ? ` · +${deltas[0][1]}: ${deltas.map(([pid]) => esc(playerName(g, pid))).join(", ")}`
+      : "";
+    const streakers = g.players.filter((p) => (row.streak[p.id] || 0) >= 2);
+    const streakNote = streakers.length
+      ? `<div class="streak-note">🔥 ${streakers.map((p) => `${esc(p.name)} — ${row.streak[p.id]} in a row`).join(" · ")}</div>`
+      : "";
+    return `
+      <div class="round-card">
+        <div class="head">
+          <span>R${r.index} · ${esc(playerName(g, r.declarerId))} · ${esc(r.trumpRank)}${r.trumpSuit === "nt" ? " NT" : suitHtml(r.trumpSuit)}</span>
+          <span class="outcome-${cls}">${outcome}</span>
+        </div>
+        <div class="detail">
+          Friends: ${friends || "—"}<br>
+          Opponents took <b>${r.defenderPoints}</b> pts${deltaText}
+        </div>
+        ${streakNote}
+      </div>`;
+  }).join("");
+
+  // Manual adjustment log
+  const adjRows = (g.adjustments || []).slice().sort((a, b) => a.at - b.at).map((a) => `
+    <div class="round-card">
+      <div class="detail">⚙ Manual: ${esc(playerName(g, a.playerId))} ${a.from} → ${a.to}</div>
+    </div>`).join("");
 
   return `
-    <h2>History</h2>
-    <div class="stack">
-      ${rounds.map((r) => {
-        const friends = r.calledFriends.map((f, i) => {
-          const by = r.revealedFriends[i];
-          return `${cardHtml(f)}${by ? " → " + esc(playerName(g, by)) : ""}`;
-        }).join(", ");
-        let outcome, cls;
-        if (r.winningSide === null) { outcome = "In progress"; cls = "tie"; }
-        else if (r.winningSide === "declaring") { outcome = "Declaring wins"; cls = "declaring"; }
-        else if (r.winningSide === "defending") { outcome = "Defenders win"; cls = "defending"; }
-        else { outcome = "Tie"; cls = "tie"; }
-        const deltas = Object.entries(r.levelDeltas);
-        const deltaText = deltas.length
-          ? ` · +${deltas[0][1]}: ${deltas.map(([pid]) => esc(playerName(g, pid))).join(", ")}`
-          : "";
-        return `
-          <div class="round-card">
-            <div class="head">
-              <span>R${r.index} · ${esc(playerName(g, r.declarerId))} · ${esc(r.trumpRank)}${r.trumpSuit === "nt" ? " NT" : suitHtml(r.trumpSuit)}</span>
-              <span class="outcome-${cls}">${outcome}</span>
-            </div>
-            <div class="detail">
-              Friends: ${friends || "—"}<br>
-              ${r.winningSide !== null ? `Defenders took <b>${r.defenderPoints}</b> pts${deltaText}` : "Round open"}
-            </div>
-          </div>`;
-      }).join("")}
-    </div>`;
+    <h2>Score tally</h2>
+    ${tally}
+    <p class="muted small">▲ green = advanced this round · 🔥 = win streak. Scroll sideways for all players.</p>
+    <h3>Rounds</h3>
+    <div class="stack">${details || `<div class="empty">No rounds yet.</div>`}</div>
+    ${adjRows ? `<h3>Manual adjustments</h3><div class="stack">${adjRows}</div>` : ""}`;
+}
+
+function suitLabel(id) {
+  if (id === "nt") return "NT ";
+  return suitHtml(id) + " ";
 }
 
 /* ============================================================
@@ -654,6 +812,7 @@ function importGameFile(file) {
       if (!g.id || loadIndex().some((m) => m.id === g.id)) g.id = newId();
       if (!g.status) g.status = "active";
       if (!g.createdAt) g.createdAt = Date.now();
+      normalizeGame(g);
       saveGame(g);
       render();
     } catch (e) {
@@ -692,6 +851,7 @@ document.addEventListener("click", (e) => {
       startDraft = null;
       revealIdx = null;
       sheet = null;
+      standingsEdit = false;
       render();
       break;
     }
@@ -731,7 +891,15 @@ document.addEventListener("click", (e) => {
     case "tab":
       tab = btn.dataset.tab;
       revealIdx = null;
+      standingsEdit = false;
       render();
+      break;
+    case "toggle-standings-edit":
+      standingsEdit = !standingsEdit;
+      render();
+      break;
+    case "adjust-level":
+      adjustLevel(btn.dataset.pid, Number(btn.dataset.dir));
       break;
     case "export-current":
       if (current) exportGame(current);

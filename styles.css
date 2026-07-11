@@ -235,6 +235,26 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1p
 .standing-row.leader .lvl { background: var(--gold); color: #451a03; }
 .standing-row .nm { flex: 1; font-weight: 700; font-size: 1.1rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .standing-row .badge { font-size: 0.8rem; color: var(--gold); border: 1px solid var(--gold); border-radius: 999px; padding: 3px 10px; }
+.standing-row .flame { font-size: 0.9rem; font-weight: 700; color: #fb923c; white-space: nowrap; }
+.standing-row .adjust { display: flex; gap: 6px; flex-shrink: 0; }
+.standing-row .adjust .btn { min-width: 42px; min-height: 42px; font-size: 1.3rem; }
+.small-btn { min-height: 40px; padding: 6px 14px; }
+
+/* ---------- score tally table ---------- */
+.tally-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); border-radius: var(--radius); }
+table.tally { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
+table.tally th, table.tally td { padding: 8px 6px; text-align: center; white-space: nowrap; border-bottom: 1px solid var(--line); }
+table.tally thead th { color: var(--muted); font-size: 0.8rem; font-weight: 700; background: var(--card-2); position: sticky; top: 0; }
+table.tally td { font-weight: 700; font-variant-numeric: tabular-nums; min-width: 40px; }
+table.tally .rowlab { position: sticky; left: 0; background: var(--card); text-align: left; padding-left: 12px; box-shadow: 1px 0 0 var(--line); }
+table.tally thead .rowlab { background: var(--card-2); z-index: 1; }
+table.tally .rl { font-weight: 800; }
+table.tally .rl-sub { color: var(--muted); font-weight: 600; font-size: 0.8rem; margin-left: 6px; }
+table.tally .start-row td, table.tally .start-row .rowlab { color: var(--muted); }
+table.tally td.moved { color: var(--accent); }
+table.tally td.moved::before { content: "▲"; font-size: 0.7rem; margin-right: 2px; vertical-align: 1px; }
+.cell-flame { font-size: 0.8rem; margin-left: 1px; }
+.streak-note { margin-top: 8px; color: #fb923c; font-weight: 600; font-size: 0.9rem; }
 
 /* ---------- history ---------- */
 .round-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
