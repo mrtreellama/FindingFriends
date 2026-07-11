@@ -62,6 +62,9 @@ function loadGame(id) {
 function normalizeGame(g) {
   if (!g) return g;
   if (!Array.isArray(g.adjustments)) g.adjustments = [];
+  // Old single-change adjustments → batch shape { at, changes: [...] }
+  g.adjustments = g.adjustments.map((a) =>
+    a.changes ? a : { at: a.at || 0, changes: [{ playerId: a.playerId, from: a.from, to: a.to, delta: a.delta }] });
   return g;
 }
 
@@ -103,6 +106,7 @@ let startDraft = null;     // { declarerId, trumpSuit, friends[] }
 let revealIdx = null;      // index of friend chip whose picker is open
 let sheet = null;          // close-round sheet: { points, delta, deltaTouched, nextDeclarerId }
 let standingsEdit = false;  // whether the Standings tab is in level-adjust mode
+let adjustDraft = null;     // staged { playerId: level } while adjusting; committed as one batch
 
 /* ============================================================
  * Helpers
@@ -613,9 +617,11 @@ function buildTimeline(g) {
       for (const p of g.players) streak[p.id] = winners.includes(p.id) ? streak[p.id] + 1 : 0;
       movers = winners;
     } else {
-      const a = ev.adj;
-      level[a.playerId] = advanceLevel(level[a.playerId], a.delta, floor);
-      movers = [a.playerId];
+      // A manual adjustment is a batch of per-player changes = one tally line.
+      for (const ch of ev.adj.changes) {
+        level[ch.playerId] = advanceLevel(level[ch.playerId], ch.delta, floor);
+      }
+      movers = ev.adj.changes.map((ch) => ch.playerId);
       // manual adjustments don't count toward win streaks
     }
     rows.push({ ev, level: { ...level }, streak: { ...streak }, movers });
@@ -634,15 +640,45 @@ function computeStreaks(g) {
   return streak;
 }
 
-function adjustLevel(pid, dir) {
+// Adjust mode stages pending levels in `adjustDraft`; nothing is written until
+// Done, and the whole batch commits as ONE adjustment event (one tally line).
+function beginStandingsEdit() {
+  standingsEdit = true;
+  adjustDraft = {};
+  for (const p of current.players) adjustDraft[p.id] = p.level;
+  render();
+}
+
+function cancelStandingsEdit() {
+  standingsEdit = false;
+  adjustDraft = null;
+  render();
+}
+
+function draftAdjust(pid, dir) {
+  if (!adjustDraft) return;
+  adjustDraft[pid] = advanceLevel(adjustDraft[pid], dir, current.settings.startingRank);
+  render();
+}
+
+function commitStandingsEdit() {
   const g = current;
-  const p = playerById(g, pid);
-  if (!p) return;
-  const to = advanceLevel(p.level, dir, g.settings.startingRank);
-  if (to === p.level) return; // already at a ceiling/floor
-  g.adjustments.push({ playerId: pid, from: p.level, to, delta: dir, at: Date.now() });
-  p.level = to;
-  saveGame(g);
+  const changes = [];
+  if (adjustDraft) {
+    for (const p of g.players) {
+      const to = adjustDraft[p.id];
+      if (to !== p.level) {
+        changes.push({ playerId: p.id, from: p.level, to, delta: RANKS.indexOf(to) - RANKS.indexOf(p.level) });
+        p.level = to;
+      }
+    }
+  }
+  if (changes.length) {
+    g.adjustments.push({ at: Date.now(), changes });
+    saveGame(g);
+  }
+  standingsEdit = false;
+  adjustDraft = null;
   render();
 }
 
@@ -659,31 +695,44 @@ function renderStandingsTab() {
   const editing = standingsEdit && g.status === "active";
   const floor = g.settings.startingRank;
 
+  const pending = editing && g.players.some((p) => adjustDraft[p.id] !== p.level);
+
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
       <h2 style="margin:0">Standings</h2>
-      ${g.status === "active" ? `
-        <button class="btn ghost small-btn" data-action="toggle-standings-edit">${editing ? "Done" : "Adjust"}</button>` : ""}
+      ${g.status !== "active" ? "" : editing ? `
+        <div style="display:flex;gap:8px">
+          <button class="btn ghost small-btn" data-action="cancel-standings-edit">Cancel</button>
+          <button class="btn primary small-btn" data-action="commit-standings-edit">Done</button>
+        </div>` : `
+        <button class="btn ghost small-btn" data-action="begin-standings-edit">Adjust</button>`}
     </div>
-    ${editing ? `<p class="muted small">Tap −/＋ to correct any player's level (e.g. the Jack Hook rule). Changes are logged in History.</p>` : ""}
+    ${editing ? `<p class="muted small">Correct any levels (e.g. the Jack Hook rule), then Done to save them as one line — or Cancel to discard.</p>` : ""}
     <div class="stack" style="margin-top:10px">
       ${sorted.map((p) => {
         const st = streaks[p.id] || 0;
+        const disp = editing ? adjustDraft[p.id] : p.level;
+        const changed = editing && disp !== p.level;
         return `
-        <div class="standing-row ${RANKS.indexOf(p.level) === topIdx ? "leader" : ""}">
-          <div class="lvl">${p.level}</div>
+        <div class="standing-row ${!editing && RANKS.indexOf(p.level) === topIdx ? "leader" : ""}">
+          <div class="lvl ${changed ? "pending" : ""}">${disp}</div>
           <div class="nm">${esc(p.name)}</div>
-          ${st >= 2 ? `<span class="flame" title="${st} wins in a row">🔥 ${st}</span>` : ""}
-          ${p.level === "A" ? `<span class="badge">at A</span>` : ""}
+          ${changed ? `<span class="was">was ${p.level}</span>` : ""}
+          ${!editing && st >= 2 ? `<span class="flame" title="${st} wins in a row">🔥 ${st}</span>` : ""}
+          ${!editing && p.level === "A" ? `<span class="badge">at A</span>` : ""}
           ${editing ? `
             <div class="adjust">
-              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="-1" ${p.level === floor ? "disabled" : ""}>−</button>
-              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="1" ${p.level === "A" ? "disabled" : ""}>＋</button>
+              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="-1" ${disp === floor ? "disabled" : ""}>−</button>
+              <button class="btn icon ghost" data-action="adjust-level" data-pid="${p.id}" data-dir="1" ${disp === "A" ? "disabled" : ""}>＋</button>
             </div>` : ""}
         </div>`;
       }).join("")}
     </div>
-    ${g.status === "active" ? `
+    ${editing ? `
+      <div class="stack" style="margin-top:16px">
+        <button class="btn primary block" data-action="commit-standings-edit" ${pending ? "" : "disabled"}>Save changes</button>
+      </div>`
+    : g.status === "active" ? `
       <div class="stack" style="margin-top:20px">
         <button class="btn danger block" data-action="end-game">End game</button>
       </div>` : ""}`;
@@ -773,10 +822,10 @@ function renderHistoryTab() {
       </div>`;
   }).join("");
 
-  // Manual adjustment log
+  // Manual adjustment log — each batch is one entry listing every change.
   const adjRows = (g.adjustments || []).slice().sort((a, b) => a.at - b.at).map((a) => `
     <div class="round-card">
-      <div class="detail">⚙ Manual: ${esc(playerName(g, a.playerId))} ${a.from} → ${a.to}</div>
+      <div class="detail">⚙ Manual: ${a.changes.map((ch) => `${esc(playerName(g, ch.playerId))} ${ch.from} → ${ch.to}`).join(" · ")}</div>
     </div>`).join("");
 
   return `
@@ -852,6 +901,7 @@ document.addEventListener("click", (e) => {
       revealIdx = null;
       sheet = null;
       standingsEdit = false;
+      adjustDraft = null;
       render();
       break;
     }
@@ -892,14 +942,20 @@ document.addEventListener("click", (e) => {
       tab = btn.dataset.tab;
       revealIdx = null;
       standingsEdit = false;
+      adjustDraft = null;
       render();
       break;
-    case "toggle-standings-edit":
-      standingsEdit = !standingsEdit;
-      render();
+    case "begin-standings-edit":
+      beginStandingsEdit();
+      break;
+    case "cancel-standings-edit":
+      cancelStandingsEdit();
+      break;
+    case "commit-standings-edit":
+      commitStandingsEdit();
       break;
     case "adjust-level":
-      adjustLevel(btn.dataset.pid, Number(btn.dataset.dir));
+      draftAdjust(btn.dataset.pid, Number(btn.dataset.dir));
       break;
     case "export-current":
       if (current) exportGame(current);

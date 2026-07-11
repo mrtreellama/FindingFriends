@@ -238,6 +238,8 @@ input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1p
 .standing-row .flame { font-size: 0.9rem; font-weight: 700; color: #fb923c; white-space: nowrap; }
 .standing-row .adjust { display: flex; gap: 6px; flex-shrink: 0; }
 .standing-row .adjust .btn { min-width: 42px; min-height: 42px; font-size: 1.3rem; }
+.standing-row .lvl.pending { background: var(--accent); color: var(--accent-ink); }
+.standing-row .was { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
 .small-btn { min-height: 40px; padding: 6px 14px; }
 
 /* ---------- score tally table ---------- */
